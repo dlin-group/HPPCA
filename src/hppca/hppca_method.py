@@ -1,7 +1,7 @@
 # hppca_method.py
 
 import numpy as np
-from scipy.linalg import block_diag, solve, inv, cholesky, LinAlgWarning
+from scipy.linalg import block_diag, solve, inv, cholesky, LinAlgWarning, cho_factor, cho_solve
 from numpy.linalg import svd, det
 import time
 import multiprocessing as mp
@@ -24,6 +24,15 @@ from .em_worker import is_missing_feature_mask, indices_for_EYm_rows
 
 # --- Import from hppca_mle_algorithm.py ---
 from .hppca_mle_algorithms import fit_hppca_alg1, fit_hppca_alg2_cs
+import os as _os
+
+# Matched kernel jitter (added 2026-11-29). The E step always uses the regularised GP prior K + 1e-9 I
+# (em_worker._stable_inverse_from_kernel). The M-step ell update historically differentiated with K + 1e-10 I.
+# The mismatch adds a spurious ~1e-9 tr(K^-2 dK/dell) term to the ell gradient that caps ell where
+# lambda_min(K(ell)) ~ 2.6e-9 (e.g. ell ~ 33 on 10 equally spaced visits 10..100). With
+# HPPCA_MATCHED_KERNEL_JITTER=1 the M step uses the same K + 1e-9 I as the E step. Default off (unchanged).
+_MATCHED_KERNEL_JITTER = _os.environ.get("HPPCA_MATCHED_KERNEL_JITTER", "0") == "1"
+_E_STEP_KERNEL_JITTER = 1e-9
 
 
 # ---- Helper Functions ----
@@ -44,6 +53,56 @@ def max_relative_error(M_old, M_new, eps=EPSILON_THRESH):
         else: return np.inf
     diff, denom = np.abs(M_new - M_old), np.abs(M_old) + eps
     denom[denom == 0] = eps; return np.max(diff / denom)
+
+
+def observed_model_diagnostics(Y_list, W1, W2, sigma2, ell_param,
+                               kernel_method, survey_times, visit_indices,
+                               compute_edf=False):
+    """Observed Gaussian log likelihood, optionally conditional smoothing edf.
+
+    This diagnostic uses latent-space solves and does not affect EM updates or
+    stopping. EDF conditions on fitted parameters and excludes model selection.
+    Its average is over the supplied (observed) subjects, not unobserved visits.
+    """
+    d1, d2 = W1.shape[1], W2.shape[1]
+    joint = np.hstack([W1, W2])
+    cache, loglik, edfs = {}, 0.0, []
+    for y, visits in zip(Y_list, visit_indices):
+        visits = np.asarray(visits, dtype=int)
+        j = len(visits)
+        key = tuple(visits)
+        if key not in cache:
+            precision = np.eye(d1+j*d2)
+            logdet_prior = 0.0
+            if "iid" not in kernel_method:
+                kernel = matern52_kernel if "matern52" in kernel_method else rbf_kernel
+                for r in range(d2):
+                    ell = np.asarray(ell_param).reshape(-1)[r] if "multi" in kernel_method else float(ell_param)
+                    k = kernel(np.asarray(survey_times)[visits], ell)[0] + 1e-9*np.eye(j)
+                    factor = cho_factor(k, lower=True)
+                    ids = d1+r+np.arange(j)*d2
+                    precision[np.ix_(ids, ids)] = cho_solve(factor, np.eye(j))
+                    logdet_prior += 2*np.log(np.diag(factor[0])).sum()
+            cache[key] = precision, logdet_prior
+        precision, logdet_prior = cache[key]
+        omega, rhs, y2, count = precision.copy(), np.zeros(d1+j*d2), 0.0, 0
+        for v in range(j):
+            mask = np.isfinite(y[:, v])
+            values, design = y[mask, v], joint[mask]
+            ids = np.r_[np.arange(d1), d1+v*d2+np.arange(d2)]
+            omega[np.ix_(ids, ids)] += design.T@design/sigma2
+            rhs[ids] += design.T@values/sigma2
+            y2 += values@values
+            count += len(values)
+        factor = cho_factor(omega, lower=True)
+        logdet = count*np.log(sigma2)+logdet_prior+2*np.log(np.diag(factor[0])).sum()
+        loglik -= .5*(count*np.log(2*np.pi)+logdet+y2/sigma2-rhs@cho_solve(factor, rhs))
+        if compute_edf:
+            edfs.append(float(len(rhs)-np.trace(cho_solve(factor, precision))))
+    result = {"observed_loglikelihood": float(loglik)}
+    if compute_edf:
+        result.update(edf_subject=np.asarray(edfs), edf_mean=float(np.mean(edfs)))
+    return result
 
 
 def _invert_kernel_with_jitter(
@@ -70,6 +129,14 @@ def _invert_kernel_with_jitter(
         except (np.linalg.LinAlgError, LinAlgWarning):
             continue
     return np.linalg.pinv(K)
+
+def _mstep_kernel_and_inverse(Sigma):
+    """Kernel used by the M-step ell update and its inverse (see _MATCHED_KERNEL_JITTER)."""
+    if not _MATCHED_KERNEL_JITTER:
+        return Sigma, _invert_kernel_with_jitter(Sigma)
+    Sigma_reg = np.array(Sigma, dtype=float, copy=True)
+    Sigma_reg[np.diag_indices_from(Sigma_reg)] += _E_STEP_KERNEL_JITTER
+    return Sigma_reg, _invert_kernel_with_jitter(Sigma_reg, jitter_schedule=(0.0, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5))
 
 def construct_index_mapping(Y_list_map):
     """
@@ -212,6 +279,7 @@ def onestep_em_gp(
     Y_obs,
     participant_original_indices,
     n_cpus=1,
+    diagnostics=None,
 ):
     """
     Run one EM step (E over all participants, then M) for the GP-HPPCA model.
@@ -273,6 +341,7 @@ def onestep_em_gp(
         Legacy placeholder list (entries are currently None) kept for backward
         compatibility of return tuple shape.
     """
+    step_start = time.perf_counter()
     n = len(Y_list)                 # effective participants
     p, d1 = W1.shape
     d2 = W2.shape[1]
@@ -379,6 +448,10 @@ def onestep_em_gp(
             EZ2ij_list[pi] = EZ2_i
 
     # ---- M-step: update W1, W2 ----
+    m_start = time.perf_counter()
+    if diagnostics is not None:
+        diagnostics["e_step_seconds"] = m_start-step_start
+        diagnostics["processed_subjects"] = len(processed_idx)
     Om_b10 = Om_b01.T
     G_tot = np.hstack([tot_sG1, tot_sG2])
     try:
@@ -432,7 +505,7 @@ def onestep_em_gp(
                 ti = survey_times[np.asarray(survey_key, dtype=int)]
                 Sigma_i, dist_or_r = kern_f(ti, ell)
                 dSigma_dell = grad1_f(ti, ell, Sigma_i, dist_or_r)
-                Sigma_inv = _invert_kernel_with_jitter(Sigma_i)
+                Sigma_reg, Sigma_inv = _mstep_kernel_and_inverse(Sigma_i)
 
                 if ktype == "rbf":
                     sqdist = dist_or_r
@@ -443,7 +516,7 @@ def onestep_em_gp(
                 dSigma_Sinv_dSigma = dSigma_dell @ Sigma_inv @ dSigma_dell
                 Sinv_dSigma = Sigma_inv @ dSigma_dell
                 tr_sinvds_sq = np.trace(Sinv_dSigma @ Sinv_dSigma)
-                cached = (Sigma_i, Sigma_inv, dSigma_dell, d2Sigma, dSigma_Sinv_dSigma, tr_sinvds_sq)
+                cached = (Sigma_reg, Sigma_inv, dSigma_dell, d2Sigma, dSigma_Sinv_dSigma, tr_sinvds_sq)
                 kernel_cache[survey_key] = cached
             elif cached is None:
                 continue
@@ -502,7 +575,7 @@ def onestep_em_gp(
                     ti = survey_times[np.asarray(survey_key, dtype=int)]
                     Sigma_r, dist_or_r = kern_f(ti, ell_r)
                     dSigma_r = grad1_f(ti, ell_r, Sigma_r, dist_or_r)
-                    Sigma_inv_r = _invert_kernel_with_jitter(Sigma_r)
+                    Sigma_reg_r, Sigma_inv_r = _mstep_kernel_and_inverse(Sigma_r)
 
                     if ktype == "rbf":
                         sqdist = dist_or_r
@@ -514,7 +587,7 @@ def onestep_em_gp(
                     Sinv_dSigma_r = Sigma_inv_r @ dSigma_r
                     tr_sinvds_sq_r = np.trace(Sinv_dSigma_r @ Sinv_dSigma_r)
                     cached_r = (
-                        Sigma_r,
+                        Sigma_reg_r,
                         Sigma_inv_r,
                         dSigma_r,
                         d2Sigma_r,
@@ -546,6 +619,8 @@ def onestep_em_gp(
 
         ell_param_new = ell_vec_new
 
+    if diagnostics is not None:
+        diagnostics["m_step_seconds"] = time.perf_counter()-m_start
     return W1_new, W2_new, sigma2_new, ell_param_new, EZ1i_list, EZ2ij_list, Y_filled_list
 
 
@@ -556,6 +631,7 @@ def EM_algorithm_gp(
     Y_obs, participant_original_indices,
     records_meta: Optional[Dict[str, Any]] = None,
     n_cpus=1, max_iter=100, tol=1e-4, eps=EPSILON_THRESH,
+    diagnostics=None, diagnostic_every=100,
 ):
     """
     Run the EM algorithm for HPPCA with a temporal prior on Z2 (GP or IID).
@@ -621,6 +697,23 @@ def EM_algorithm_gp(
     d1 = W1_init.shape[1]
     d2 = W2_init.shape[1]
 
+    if diagnostics is not None:
+        diagnostics.update(trace=[], likelihood_seconds=0.0,
+                           e_step_seconds=0.0, m_step_seconds=0.0,
+                           stopping_rule="legacy_max_entrywise_relative_covariance_change")
+    def checkpoint(row, w1, w2, s2, ell, edf=False):
+        start = time.perf_counter()
+        try:
+            values = observed_model_diagnostics(Y_list, w1, w2, s2, ell,
+                kernel_method, survey_times, participant_survey_indices, compute_edf=edf)
+            if edf:
+                diagnostics["edf_subject"] = values.pop("edf_subject")
+                diagnostics["edf_mean"] = values.pop("edf_mean")
+            row.update(values)
+        except Exception as exc:
+            row["diagnostic_error"] = f"{type(exc).__name__}: {exc}"
+        diagnostics["likelihood_seconds"] += time.perf_counter()-start
+
     n_eff = len(Y_list)
 
     W1, W2, sigma2 = W1_init.copy(), W2_init.copy(), sigma2_init
@@ -638,6 +731,14 @@ def EM_algorithm_gp(
     EZ1i_final_list = [None] * n_eff
     EZ2ij_final_list = [None] * n_eff
 
+    em_start = time.perf_counter()
+    if diagnostics is not None:
+        initial_row = dict(iteration=0, sigma2=float(sigma2),
+                           ell=None if ell_param is None else np.asarray(ell_param).tolist(),
+                           em_elapsed_seconds=0.0)
+        checkpoint(initial_row, W1, W2, sigma2, ell_param)
+        diagnostics["trace"].append(initial_row)
+
     print(f"\nStarting EM (Kernel: {kernel_method}). n_eff={n_eff}, MaxIter:{max_iter}, Tol:{tol}")
 
     for iteration in range(max_iter):
@@ -646,10 +747,11 @@ def EM_algorithm_gp(
         W1_old, W2_old, sigma2_old = W1.copy(), W2.copy(), sigma2
         ell_param_old = ell_param.copy() if isinstance(ell_param, np.ndarray) else ell_param
 
+        step_metrics = {} if diagnostics is not None else None
         W1_new, W2_new, sigma2_new, ell_param_new, EZ1i_curr, EZ2ij_curr, _ = onestep_em_gp(
             Y_list, W1, W2, sigma2, ell_param, kernel_method,
             survey_times, participant_survey_indices, index_mapping_list,
-            Y_obs, participant_original_indices, n_cpus=n_cpus
+            Y_obs, participant_original_indices, n_cpus=n_cpus, diagnostics=step_metrics
         )
 
         W1, W2, sigma2, ell_param = W1_new, W2_new, sigma2_new, ell_param_new
@@ -672,6 +774,28 @@ def EM_algorithm_gp(
             ell_mre = max_relative_error(ell_param_old, ell_param, eps)
         max_chg = max(W1mre, W2mre, s2mre, ell_mre) if iteration > 0 else np.inf
 
+        if diagnostics is not None:
+            # Count every E/M step, independently of the sparse convergence trace.
+            diagnostics["e_step_seconds"] += step_metrics["e_step_seconds"]
+            diagnostics["m_step_seconds"] += step_metrics["m_step_seconds"]
+            final_iteration = (max_chg < tol and iteration > 0) or iteration == max_iter-1
+            scheduled_checkpoint = iteration == 0 or (diagnostic_every > 0 and (iteration+1) % diagnostic_every == 0)
+            if scheduled_checkpoint or final_iteration:
+                def relative_frobenius(old, new):
+                    a, b = old@old.T, new@new.T
+                    return float(np.linalg.norm(b-a, "fro")/max(np.linalg.norm(a, "fro"), 1e-12))
+                row = dict(iteration=iteration+1,
+                           processed_subjects=step_metrics["processed_subjects"],
+                           covariance1_relative_frobenius=relative_frobenius(W1_old, W1),
+                           covariance2_relative_frobenius=relative_frobenius(W2_old, W2),
+                           legacy_max_change=float(max_chg), sigma2=float(sigma2),
+                           ell=None if ell_param is None else np.asarray(ell_param).tolist())
+                # The final checkpoint below computes likelihood and EDF together.
+                if not final_iteration:
+                    checkpoint(row, W1, W2, sigma2, ell_param)
+                row["em_elapsed_seconds"] = time.perf_counter()-em_start-diagnostics["likelihood_seconds"]
+                diagnostics["trace"].append(row)
+
         iter_time = time.time() - start_iter_time
         print(f"MREs — W1: {W1mre:.3e} | W2: {W2mre:.3e} | s2: {s2mre:.3e} | ell: {ell_mre:.3e}")
         print(f"s2={sigma2:.4f}, ell={ell_param}, MaxRelErr={max_chg:.3e}")
@@ -687,6 +811,13 @@ def EM_algorithm_gp(
             iteration_num = iteration + 1
 
     W1f, W2f, s2f, ell_pf = W1, W2, sigma2, ell_param
+
+    if diagnostics is not None:
+        checkpoint(diagnostics["trace"][-1], W1f, W2f, s2f, ell_pf, edf=True)
+        diagnostics["em_seconds"] = time.perf_counter()-em_start-diagnostics["likelihood_seconds"]
+        diagnostics["convergence_reason"] = "tolerance" if converged else "max_iter"
+        diagnostics["posterior_parameter_version"] = "preceding_E_step_legacy_behavior"
+    prediction_start = time.perf_counter()
 
     # Final, one-shot imputation
     if Y_obs is not None:
@@ -717,6 +848,8 @@ def EM_algorithm_gp(
             ell_param=ell_pf,
         )
 
+    if diagnostics is not None:
+        diagnostics["prediction_seconds"] = time.perf_counter()-prediction_start
     return W1f, W2f, s2f, ell_pf, EZ1i_final_list, EZ2ij_final_list, Y_filled, iteration_num, converged
 
 
@@ -2003,6 +2136,8 @@ def fit_hppca(
     feature_cols: list[str] | list[int] | None = None,
     return_filled_dataframe: bool | None = True,
     return_latent_dataframe: bool = True,
+    diagnostics: dict | None = None,
+    diagnostic_every: int = 100,
 ):
     """
     Convenience wrapper for fitting HPPCA.
@@ -2113,6 +2248,15 @@ def fit_hppca(
         * a tensor for 3D tensor input.
     - Set `return_filled_dataframe` explicitly to override this behavior for
       3D tensor input. Tabular input always returns filled data as a DataFrame.
+    - Optional `diagnostics` is filled in place with cumulative phase times,
+      sparse convergence traces, observed likelihood and conditional edf. Tuple
+      outputs, updates, and the stopping rule are unchanged. `diagnostic_every`
+      controls saved convergence/likelihood checkpoints; 0 keeps only the initial,
+      first and final points. E/M totals include every iteration, with no per-step
+      timing columns in the trace.
+    - With `init_method="provided"`, use the explicit W1_init, W2_init,
+      sigma2_init and (for a GP) ell_param_init. This permits a separate
+      initialization design without changing the EM observation times.
     """
     if seed is not None:
         np.random.seed(seed)
@@ -2146,7 +2290,30 @@ def fit_hppca(
         Y_obs_tensor = None
 
     # 2) Choose initializer
-    if init_method in ("algo1", "algo2_cs"):
+    init_start = time.perf_counter()
+    if diagnostics is not None:
+        diagnostics["actual_init_method"] = init_method
+    if init_method == "provided":
+        if W1_init is None or W2_init is None or sigma2_init is None:
+            raise ValueError("provided initialization requires W1_init, W2_init and sigma2_init")
+        W1_init = np.asarray(W1_init, dtype=float).copy()
+        W2_init = np.asarray(W2_init, dtype=float).copy()
+        sigma2_init = float(sigma2_init)
+        if W1_init.shape != (p,d1) or W2_init.shape != (p,d2):
+            raise ValueError("Initial loading matrices have incorrect dimensions")
+        if not np.isfinite(W1_init).all() or not np.isfinite(W2_init).all() or not np.isfinite(sigma2_init) or sigma2_init <= 0:
+            raise ValueError("Initial parameters must be finite with positive noise variance")
+        if "iid" in kernel_method:
+            ell_param_init = None
+        else:
+            if ell_param_init is None:
+                raise ValueError("A GP requires an initial length scale")
+            ell_values = np.asarray(ell_param_init,dtype=float).reshape(-1)
+            expected = d2 if "multi_ell" in kernel_method else 1
+            if ell_values.size != expected or not np.isfinite(ell_values).all() or np.any(ell_values <= 0):
+                raise ValueError("Invalid initial GP length scale(s)")
+            ell_param_init = ell_values.copy() if "multi_ell" in kernel_method else float(ell_values[0])
+    elif init_method in ("algo1", "algo2_cs"):
         init_input = Y_obs_tensor if input_is_tensor else Y_obs
         try:
             if init_method == "algo1":
@@ -2176,6 +2343,9 @@ def fit_hppca(
                     feature_cols=feature_cols,
                 )
         except Exception as exc:
+            if diagnostics is not None:
+                diagnostics["actual_init_method"] = "random_fallback"
+                diagnostics["initialization_error"] = f"{type(exc).__name__}: {exc}"
             warnings.warn(
                 f"Initialization via '{init_method}' failed "
                 f"({type(exc).__name__}: {exc}). Falling back to random initialization."
@@ -2188,6 +2358,8 @@ def fit_hppca(
             p, d1, d2, J, survey_times, kernel_method
         )
 
+    if diagnostics is not None:
+        diagnostics["initialization_seconds"] = time.perf_counter()-init_start
     # 3) Run EM
     (
         W1f, W2f, s2f, ell_pf,
@@ -2198,7 +2370,8 @@ def fit_hppca(
         kernel_method, survey_times, participant_survey_indices,
         Y_obs_tensor, participant_original_indices,
         records_meta=records_meta,
-        n_cpus=n_cpus, max_iter=max_iter, tol=tol
+        n_cpus=n_cpus, max_iter=max_iter, tol=tol,
+        diagnostics=diagnostics, diagnostic_every=diagnostic_every
     )
 
     if return_filled_dataframe:

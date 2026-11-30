@@ -1,149 +1,85 @@
 #!/usr/bin/env Rscript
-
-suppressPackageStartupMessages({
-  library(dplyr)
-  library(readr)
-  library(purrr)
-  library(stringr)
+# New per-run CSVs contain scenario metadata; never infer it from filenames.
+args <- commandArgs(trailingOnly = TRUE)
+opts <- list(comparison_dir=file.path("sim_results", "sim_comparison_section_3_2"),
+             hppca_dir=file.path("sim_results", "results_hppca_init"), output_dir=NULL)
+if (length(args) %% 2 != 0) stop("Use --comparison_dir DIR --hppca_dir DIR [--output_dir DIR]")
+if (length(args)) for (i in seq(1, length(args), by=2)) {
+  key <- sub("^--", "", args[i])
+  if (!(key %in% names(opts))) stop("Unknown argument: ", args[i])
+  opts[[key]] <- args[i+1]
+}
+if (is.null(opts$output_dir)) opts$output_dir <- file.path(opts$comparison_dir, "summary")
+dir.create(opts$output_dir, recursive=TRUE, showWarnings=FALSE)
+comparison <- list.files(opts$comparison_dir, pattern="^compare_metrics_partial_.*\\.csv$", recursive=TRUE, full.names=TRUE)
+hppca <- list.files(opts$hppca_dir, pattern="_results\\.csv$", recursive=TRUE, full.names=TRUE)
+if (!length(comparison) || !length(hppca)) stop("Both comparison and HPPCA per-run CSVs are required.")
+require_columns <- function(x, columns, file) {
+  absent <- setdiff(columns, names(x))
+  if (length(absent)) stop("Missing columns in ", file, ": ", paste(absent, collapse=", "),
+                           ". Select outputs from the instrumented simulation scripts.")
+}
+read_comparison <- function(file) {
+  x <- read.csv(file, stringsAsFactors=FALSE, check.names=FALSE)
+  require_columns(x, c("method","seed","n","J","p","d1","d2","r","s","km","ell", "status","mse_missing","total_time"), file)
+  x$source_file <- file
+  x
+}
+read_hppca <- function(file) {
+  x <- read.csv(file, stringsAsFactors=FALSE, check.names=FALSE)
+  require_columns(x, c("seed","n_orig","J","p","d1","d2","missing_rate","sigma2_true","kernel_method", "ell_true_sim","mse_missing_hppca","num_missing_entries","converged","total_time"), file)
+  x$method <- "HPPCA"
+  mapping <- c(n_orig="n", missing_rate="r", sigma2_true="s", kernel_method="km",
+               mse_missing_hppca="mse_missing", num_missing_entries="num_missing", mae_missing_hppca="mae_missing")
+  for (old in names(mapping)) if (old %in% names(x)) x[[mapping[[old]]]] <- x[[old]]
+  x$ell <- suppressWarnings(as.numeric(sub(";.*", "", x$ell_true_sim)))
+  x$ell[x$km == "gp_iid"] <- NA_real_
+  x$ell_vector <- x$ell_true_sim
+  if (!("status" %in% names(x))) x$status <- "completed"
+  x$source_file <- file
+  x
+}
+parts <- c(lapply(comparison, read_comparison), lapply(hppca, read_hppca))
+all_names <- unique(unlist(lapply(parts, names)))
+parts <- lapply(parts, function(x) { for (name in setdiff(all_names, names(x))) x[[name]] <- NA; x[all_names] })
+raw <- do.call(rbind, parts)
+write.csv(raw, file.path(opts$output_dir, "ALL_runs_combined.csv"), row.names=FALSE, na="")
+# This file is now an output, rather than an undocumented required input.
+write.csv(raw[raw$method == "HPPCA", ], file.path(opts$output_dir, "ALL_hppca_runs_combined_hppca_correct.csv"), row.names=FALSE, na="")
+raw$kernel_parameter_key <- vapply(seq_len(nrow(raw)), function(i) {
+  if (raw$km[i] == "gp_iid") return("None")
+  if (grepl("single_ell", raw$km[i])) return(as.character(raw$ell[i]))
+  text <- gsub("[^0-9eE+.;,-]", "", raw$ell_vector[i])
+  paste(sort(as.numeric(strsplit(text, "[,;]")[[1]])), collapse=";")
+}, character(1))
+keys <- c("method","n","J","p","d1","d2","r","s","km","kernel_parameter_key")
+# CV-selected L may vary across replicates and must not split a scenario into
+# separate summaries. The selection RULE and candidate set define the method.
+keys <- c(keys, intersect(c("init_method", "tolerance", "lfm_rank_selection",
+                           "lfm_candidate_ranks", "lfm_pve"), names(raw)))
+key_values <- lapply(raw[keys], function(x) ifelse(is.na(x), "None", as.character(x)))
+indices <- split(seq_len(nrow(raw)), do.call(paste, c(key_values, sep="|")))
+safe_mean <- function(x) if (length(x)) mean(x) else NA_real_
+safe_sd <- function(x) if (length(x)>1) sd(x) else NA_real_
+summary <- lapply(indices, function(ii) {
+  x <- raw[ii, , drop=FALSE]
+  out <- x[1, keys, drop=FALSE]
+  completed <- x$status == "completed"
+  conv <- tolower(as.character(x$converged))
+  out$n_recorded <- nrow(x)
+  out$n_completed <- sum(completed)
+  out$n_failed <- sum(x$status == "failed")
+  out$n_nonconverged <- sum(completed & conv %in% c("false", "0"))
+  out$n_convergence_unreported <- sum(completed & is.na(x$converged))
+  for (metric in intersect(c("mse_missing","mae_missing","signal_mse_missing","total_time","fit_predict_seconds","peak_process_tree_rss_mib_sampled"), names(x))) {
+    values <- x[[metric]][completed & is.finite(x[[metric]])]
+    out[[paste0(metric,"_n")]] <- length(values)
+    out[[paste0(metric,"_mean")]] <- safe_mean(values)
+    out[[paste0(metric,"_sd")]] <- safe_sd(values)
+    out[[paste0(metric,"_mcse")]] <- safe_sd(values)/sqrt(length(values))
+  }
+  out
 })
-
-# Root results directory holding CSVs from comparison runs.
-results_dir <- file.path("sim_results", "sim_comparison_section_3_2")
-summary_dir <- file.path(results_dir, "summary")
-dir.create(summary_dir, showWarnings = FALSE, recursive = TRUE)
-
-out_raw     <- file.path(summary_dir, "ALL_runs_combined.csv")
-
-message("Reading CSVs from: ", results_dir)
-
-# Collect all result CSVs
-csv_files <- list.files(results_dir, pattern = "\\.csv$", full.names = TRUE, recursive = TRUE)
-if (length(csv_files) == 0) {
-  stop("No result CSVs found in ", results_dir)
-}
-
-read_one <- function(fp) {
-  message("Reading file: ", fp)
-  df <- suppressMessages(readr::read_csv(fp, show_col_types = FALSE))
-  # Force consistent types across files before binding
-  ## get n, J, p, d1, d2, r, s, km, ell, sd from filename
-  # km should be gp_iid or gp_rbf_single_ell
-  fn <- basename(fp)
-    pattern <- paste0(
-        "compare_metrics_partial_",
-        "n(\\d+)_",
-        "J(\\d+)_",
-        "p(\\d+)_",
-        "d1(\\d+)_",
-        "d2(\\d+)_",
-        "r([0-9\\.]+)_",
-        "s([0-9\\.]+)_",
-        "km(|gp_iid|gp_rbf_single_ell)_",
-        "ell([0-9\\.]+)_",
-        "sd([0-9\\.]+)\\.csv"
-    )
-    matches <- str_match(fn, pattern)
-    if (is.na(matches[1,1])) {
-      stop("Filename does not match expected pattern: ", fn)
-    }
-    n <- matches[1,2]
-    J <- matches[1,3]
-    p <- matches[1,4]
-    d1 <- matches[1,5]
-    d2 <- matches[1,6]
-    r <- matches[1,7]
-    s <- matches[1,8]
-    km <- matches[1,9]
-    ell <- matches[1,10]
-    sd <- matches[1,11]
-    print(paste("Extracted params:", n, J, p, d1, d2, r, s, km, ell, sd))
-    df <- df %>%
-        mutate(
-        n = as.integer(n),
-        J = as.integer(J),
-        p = as.integer(p),
-        d1 = as.integer(d1),
-        d2 = as.integer(d2),
-        r = as.numeric(r),
-        s = as.numeric(s),
-        km = as.character(km),
-        ell = as.numeric(ell),
-        sd = as.numeric(sd)
-    )
-}
-df_all <- purrr::map_dfr(csv_files, read_one)
-
-# Write combined raw rows
-readr::write_csv(df_all, out_raw)
-message("Wrote combined rows to: ", out_raw)
-
-
-## find out the missing seeds for r = 0.7, J = 10 for each kernel method (suppose the seed should exist from 1 to 100)
-missing_seeds <- df_all %>%
-  filter(r == 0.7, J == 10) %>%
-  group_by(n, p, d1, d2, s, km, ell, method) %>%
-  summarize(
-    existing_seeds = list(unique(seed)),
-    .groups = "drop"
-  ) %>%
-  mutate(
-    missing_seeds = map(existing_seeds, ~ setdiff(1:100, .x))
-  ) %>%
-  select(-existing_seeds)
-
-print("Missing seeds for r = 0.7, J = 10:")
-print(missing_seeds)
-
-
-summary_dir <- file.path(results_dir, "summary")
-out_raw     <- file.path(summary_dir, "ALL_runs_combined.csv")
-
-## read this to plot comparison of avg MSE across methods
-
-all_results_df <- read.csv(out_raw)
-
-hppca_summary_file <- file.path(results_dir, "summary", "ALL_hppca_runs_combined_hppca_correct.csv")
-hppca_mse_all_runs <- read.csv(hppca_summary_file)
-hppca_mse_all_runs <- hppca_mse_all_runs %>%
-  mutate(
-    method = "HPPCA"
-  ) %>%
-  filter(missing_rate != 0) %>%
-  select(method, seed, num_missing_entries, mse_missing_hppca, n_orig, J, p, d1, d2, missing_rate, sigma2_true, kernel_method, ell_true_sim)
-
-## in hppca_mse_all_runs, if ell_true_sim is not none, it is a vector like number;number;... replace it with the number before the first ;
-hppca_mse_all_runs <- hppca_mse_all_runs %>%
-  mutate(
-    ell_true_sim = ifelse(grepl(";", ell_true_sim), as.numeric(sub(";.*", "", ell_true_sim)), as.numeric(ell_true_sim))
-  )
-
-colnames(hppca_mse_all_runs) <- colnames(all_results_df)
-
-## in all_results_df, if km is gp_iid, replace ell with NA
-all_results_df <- all_results_df %>%
-  select(-sd) %>%
-  mutate(
-    ell = ifelse(km == "gp_iid", NA, ell)
-  )
-
-all_results_df <- rbind(all_results_df, hppca_mse_all_runs)
-# Write combined raw rows
-readr::write_csv(all_results_df, out_raw)
-message("Wrote combined rows to: ", out_raw)
-
-### add how many rows per group
-summary <- all_results_df %>%
-  group_by(n, J, p, d1, d2, r, s, km, ell, method) %>%
-  summarize(
-    across(
-      where(is.numeric),
-      list(
-        n = ~ n(),
-        mean = ~ mean(.x, na.rm = TRUE),
-        sd = ~ sd(.x, na.rm = TRUE)
-      ),
-      .names = "{.col}_{.fn}"
-    ),
-    .groups = "drop"
-  ) %>%
-  readr::write_csv(file.path(summary_dir, "ALL_runs_summary.csv"))
+write.csv(do.call(rbind, summary), file.path(opts$output_dir, "ALL_runs_summary.csv"), row.names=FALSE, na="")
+writeLines(capture.output(sessionInfo()), file.path(opts$output_dir, "R_sessionInfo.txt"))
+message("Wrote raw rows, failure/convergence counts and Monte Carlo standard errors to ", opts$output_dir)

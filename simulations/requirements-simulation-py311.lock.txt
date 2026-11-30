@@ -1,0 +1,26 @@
+# Tested on Python 3.11.11 / Linux; active dependency closure in the existing environment.
+# Install this file before building/installing the local hppca package.
+contourpy==1.3.1
+cycler==0.12.1
+FDApy==1.0.3
+fonttools==4.55.8
+joblib==1.4.2
+kiwisolver==1.4.8
+lazy_loader==0.4
+matplotlib==3.10.0
+numpy==1.26.4
+packaging==24.2
+pandas==3.0.0
+pillow==11.1.0
+psutil==5.9.0
+pybind11==3.0.1
+pyparsing==3.2.1
+pyppca==0.0.4
+python-dateutil==2.9.0.post0
+scikit-learn==1.5.2
+scipy==1.16.1
+seaborn==0.13.2
+setuptools==72.1.0
+six==1.16.0
+threadpoolctl==3.5.0
+wheel==0.44.0

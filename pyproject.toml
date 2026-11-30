@@ -23,6 +23,16 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest"]
+simulation = [
+  "numpy==1.26.4",
+  "scipy==1.16.1",
+  "pandas==3.0.0",
+  "FDApy==1.0.3",
+  "pyppca==0.0.4",
+  "matplotlib==3.10.0",
+  "seaborn==0.13.2",
+  "psutil==5.9.0",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]

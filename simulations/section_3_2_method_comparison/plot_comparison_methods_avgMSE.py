@@ -25,30 +25,62 @@ method_map = {
     "HPPCA": "HPPCA",
     "PPCA_iid": "PPCA",
     "mFPCA_covariance": "mFPCA (cov)",
-    "mFPCA_inner-product": "mFPCA (inner)"
+    "mFPCA_inner-product": "mFPCA (inner)",
+    "LFM_mFACEs": "LFM-mFACEs"
 }
+unknown = sorted(set(df['method'].dropna())-set(method_map))
+if unknown:
+    raise ValueError(f"Unknown comparison methods: {unknown}; extend method_map before plotting")
+# The historical broken-axis limits may hide new comparator values. When LFM
+# is present, use an ordinary axis spanning all successful finite results.
+has_lfm = (df['method'] == 'LFM_mFACEs').any()
+if 'status' in df:
+    failures = int((df['status'] != 'completed').sum())
+    if failures:
+        print(f"Plotting completed fits only; {failures} failed/incomplete rows remain in the input CSV.")
+    df = df[df['status'] == 'completed'].copy()
+df = df[np.isfinite(df['mse_missing'])].copy()
 df = df[~df['r'].isin([0.7, 0.9])] ## remove too high missing
 # For gp_rbf_single_ell, keep the ell=10 scenario only.
 mask = (df['km'] != "gp_rbf_single_ell") | (df['ell'] == 10)
 df = df[mask].copy()
 df['method'] = df['method'].map(method_map)
-method_order = ["HPPCA", "PPCA", "mFPCA (cov)", "mFPCA (inner)"]
+method_order = ["HPPCA", "PPCA", "mFPCA (cov)", "mFPCA (inner)", "LFM-mFACEs"]
+method_order = [name for name in method_order if name in set(df['method'])]
 df['method'] = pd.Categorical(df['method'], categories=method_order, ordered=True)
 df = df.sort_values(['r', 'J', 'km'])
 def format_label(x):
-    base = f"J={int(x['J'])}, $p_{{miss}}$={x['r']}"
+    base = f"J={int(x['J'])}, p={int(x['p'])}, $p_{{miss}}$={x['r']}"
     
     if x['km'] == "gp_iid":
         return f"{base}\nKernel=IID"
     else:
-        return f"{base}\nKernel=RBF, $\ell$={int(x['ell'])}"
+        kernel = "Matérn-5/2" if "matern52" in x['km'] else "RBF"
+        return f"{base}\nKernel={kernel}, $\\ell$={x['ell']:g}"
 
 df['facet_label'] = df.apply(format_label, axis=1)
 facets = df['facet_label'].unique()
+if not len(facets):
+    raise ValueError("No finite completed MSE rows remain after selecting plot scenarios")
 n_cols = 4
 n_rows = (len(facets) + n_cols - 1) // n_cols
 
 fig = plt.figure(figsize=(15, 6 * n_rows))
+if has_lfm:
+    for i, label in enumerate(facets):
+        ax = fig.add_subplot(n_rows, n_cols, i+1)
+        subset = df[df['facet_label'] == label]
+        sns.boxplot(data=subset, x='method', y='mse_missing', ax=ax,
+                    order=method_order, color='lightsteelblue', fliersize=1)
+        ax.set_title(label)
+        ax.set_xlabel("")
+        ax.set_ylabel("MSE (Missing)")
+        ax.tick_params(axis='x', labelrotation=40)
+    fig.tight_layout()
+    os.makedirs(os.path.dirname(args.output_png) or '.', exist_ok=True)
+    fig.savefig(args.output_png, bbox_inches='tight')
+    plt.close(fig)
+    raise SystemExit(0)
 y_low_lim = [0.25, 0.4]
 y_high_lim = [0.8, 5.5]
 
