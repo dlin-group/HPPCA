@@ -30,8 +30,9 @@ import os as _os
 # (em_worker._stable_inverse_from_kernel). The M-step ell update historically differentiated with K + 1e-10 I.
 # The mismatch adds a spurious ~1e-9 tr(K^-2 dK/dell) term to the ell gradient that caps ell where
 # lambda_min(K(ell)) ~ 2.6e-9 (e.g. ell ~ 33 on 10 equally spaced visits 10..100). With
-# HPPCA_MATCHED_KERNEL_JITTER=1 the M step uses the same K + 1e-9 I as the E step. Default off (unchanged).
-_MATCHED_KERNEL_JITTER = _os.environ.get("HPPCA_MATCHED_KERNEL_JITTER", "0") == "1"
+# Since v1.1.0 the M step uses the same K + 1e-9 I as the E step (default). Set HPPCA_MATCHED_KERNEL_JITTER=0 to
+# reproduce the behaviour of v1.0.0 (used for the original submission).
+_MATCHED_KERNEL_JITTER = _os.environ.get("HPPCA_MATCHED_KERNEL_JITTER", "1") != "0"
 _E_STEP_KERNEL_JITTER = 1e-9
 
 
@@ -2258,6 +2259,12 @@ def fit_hppca(
       sigma2_init and (for a GP) ell_param_init. This permits a separate
       initialization design without changing the EM observation times.
     """
+    if int(d2) < 1:
+        raise ValueError("d2 must be >= 1: HPPCA requires at least one time-varying (within-subject) dimension; "
+                         "a static-only model (d2 = 0) is not supported.")
+    if int(d1) < 0:
+        raise ValueError("d1 must be >= 0.")
+
     if seed is not None:
         np.random.seed(seed)
 

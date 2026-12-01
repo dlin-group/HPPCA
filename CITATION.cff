@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite the associated HPPCA manuscript."
 title: "Hierarchical Probabilistic Principal Component Analysis of Longitudinal Data"
-version: "0.0.1"
+version: "1.1.0"
 date-released: "2026-04-22"
 authors:
   - family-names: Zhang
