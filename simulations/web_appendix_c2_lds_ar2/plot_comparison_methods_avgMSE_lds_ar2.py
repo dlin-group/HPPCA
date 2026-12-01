@@ -22,6 +22,8 @@ parser.add_argument(
     ),
     help="Path for the output figure.",
 )
+parser.add_argument("--J", type=int, default=None,
+    help="Number of visits to plot (5: main-text Figure 2; 10: Web Figure 1). Default: all J in the input (AR(2) figure).")
 args = parser.parse_args()
 
 df = pd.read_csv(args.input_csv)
@@ -34,15 +36,21 @@ method_map = {
     "HPPCA": "HPPCA",
     "PPCA_iid": "PPCA",
     "mFPCA_covariance": "mFPCA (cov)",
-    "mFPCA_inner-product": "mFPCA (inner)"
+    "mFPCA_inner-product": "mFPCA (inner)",
+    "LFM_full_PVE": "LFM (PVE .95)",
+    "LFM_full_untrunc": "LFM (untrunc.)",
 }
 df["method"] = df["method"].map(method_map)
-method_order = ["HPPCA", "PPCA", "mFPCA (cov)", "mFPCA (inner)"]
+method_order = [m for m in ["HPPCA", "PPCA", "mFPCA (cov)", "mFPCA (inner)", "LFM (PVE .95)", "LFM (untrunc.)"] if m in set(df["method"].dropna())]
 df = df[df["method"].notna()].copy()
 df["method"] = pd.Categorical(df["method"], categories=method_order, ordered=True)
 
 # Sort by r, J, d1 to keep facet arrangement stable
 df = df.sort_values(["r", "J", "d1"])
+if args.J is not None:
+    df = df[df["J"] == args.J]
+if df.empty:
+    raise SystemExit("No rows to plot: check --input_csv and --J.")
 
 # 4. Facet labels and layout
 def format_label(x):

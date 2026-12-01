@@ -314,10 +314,10 @@ def main():
     parser = argparse.ArgumentParser(description="Compare HPPCA vs Others on AR(2)-LDS Simulated Data")
 
     # Simulation Args
-    parser.add_argument("--n", type=int, default=10)
-    parser.add_argument("--J", type=int, default=10)
-    parser.add_argument("--p", type=int, default=20)
-    parser.add_argument("--rate", type=float, default=0.2, help="Missing rate")
+    parser.add_argument("--n", type=int, default=1000)
+    parser.add_argument("--J", type=int, default=5)
+    parser.add_argument("--p", type=int, default=50)
+    parser.add_argument("--rate", type=float, default=0.3, help="Missing rate (paper grid: 0.1, 0.3, 0.5)")
 
     parser.add_argument("--phi1", type=float, default=0.8,
                         help="AR(2) phi1 shared by all latent dimensions.")
@@ -329,7 +329,7 @@ def main():
     # Fitting Settings
     parser.add_argument("--d1", type=int, default=2)
     parser.add_argument("--d2", type=int, default=2)
-    parser.add_argument("--iter", type=int, default=5)
+    parser.add_argument("--iter", type=int, default=50000)
     parser.add_argument("--n_cpus", type=int, default=3)
     parser.add_argument("--kernel_method", type=str, default="gp_rbf_single_ell")
     parser.add_argument("--init_method", type=str, default="algo2_cs")

@@ -14,9 +14,11 @@ parser.add_argument(
 )
 parser.add_argument(
     "--output_png",
-    default=os.path.join("sim_results", "sim_LDSdiag_cmp", "summary", "MSE_Comparison_Standard_lds_J10.png"),
-    help="Path for the output figure.",
+    default=None,
+    help="Path for the output figure (default: .../summary/MSE_Comparison_Standard_lds_J<J>.png).",
 )
+parser.add_argument("--J", type=int, default=None,
+    help="Number of visits to plot (5: main-text Figure 2; 10: Web Figure 1). Default: 5.")
 args = parser.parse_args()
 
 df = pd.read_csv(args.input_csv)
@@ -26,15 +28,20 @@ method_map = {
     "HPPCA": "HPPCA",
     "PPCA_iid": "PPCA",
     "mFPCA_covariance": "mFPCA (cov)",
-    "mFPCA_inner-product": "mFPCA (inner)"
+    "mFPCA_inner-product": "mFPCA (inner)",
+    "LFM_full_PVE": "LFM (PVE .95)",
+    "LFM_full_untrunc": "LFM (untrunc.)",
 }
 df['method'] = df['method'].map(method_map)
-method_order = ["HPPCA", "PPCA", "mFPCA (cov)", "mFPCA (inner)"]
+method_order = [m for m in ["HPPCA", "PPCA", "mFPCA (cov)", "mFPCA (inner)", "LFM (PVE .95)", "LFM (untrunc.)"] if m in set(df["method"].dropna())]
 df['method'] = pd.Categorical(df['method'], categories=method_order, ordered=True)
 
 # Sort to keep facet order stable.
 df = df.sort_values(['r', 'J', 'rho'])
-df = df[~df['J'].isin([5])] ## remove too high missing
+J_plot = 5 if args.J is None else args.J   # the original script dropped J=5 here and so could not draw Figure 2
+df = df[df['J'] == J_plot]
+if df.empty:
+    raise SystemExit(f"No rows with J={J_plot} in {args.input_csv}.")
 
 def format_label(x):
     return f"$p_{{miss}}$={x['r']}, rho={x['rho']}"
@@ -46,7 +53,7 @@ n_rows = 3
 n_cols = math.ceil(len(facets) / n_rows)
 
 fig, axes = plt.subplots(n_rows, n_cols, figsize=(n_cols * 4, n_rows * 5), sharey=True)
-axes = axes.flatten()
+axes = np.array(axes).reshape(-1)
 
 for i, label in enumerate(facets):
     ax = axes[i]
@@ -67,6 +74,8 @@ for i, label in enumerate(facets):
 fig.text(0.02, 0.5, 'MSE (Missing)', va='center', rotation='vertical', fontsize=14, fontweight='bold')
 plt.tight_layout(rect=[0.03, 0.03, 1, 0.95])
 
+if args.output_png is None:
+    args.output_png = os.path.join("sim_results", "sim_LDSdiag_cmp", "summary", f"MSE_Comparison_Standard_lds_J{J_plot}.png")
 output_dir = os.path.dirname(args.output_png)
 if output_dir:
     os.makedirs(output_dir, exist_ok=True)
