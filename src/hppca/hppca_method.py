@@ -106,6 +106,61 @@ def observed_model_diagnostics(Y_list, W1, W2, sigma2, ell_param,
     return result
 
 
+# ---- Stopping rules ----
+# "param" (default): maximum entrywise relative change of W1 W1', W2 W2', sigma2 and ell between
+#   successive iterations (the rule of Algorithm 1 in the paper and of all reported fits).
+# "loglik": relative change of the observed-data log-likelihood,
+#   |l(t) - l(t-1)| / (|l(t-1)| + eps), evaluated once per iteration (Web Appendix E.13).
+STOP_RULES = ("param", "loglik")
+DEFAULT_TOL = {"param": 1e-4, "loglik": 1e-8}
+
+
+def resolve_stop_rule(stop_rule="param", tol=None):
+    """Check `stop_rule` and return (stop_rule, tol), filling in the rule's default tol if tol is None."""
+    rule = str(stop_rule).strip().lower()
+    if rule not in STOP_RULES:
+        raise ValueError(f"stop_rule must be one of {STOP_RULES}, got {stop_rule!r}")
+    tol = DEFAULT_TOL[rule] if tol is None else float(tol)
+    if not np.isfinite(tol) or tol <= 0:
+        raise ValueError(f"tol must be a positive finite number, got {tol!r}")
+    return rule, tol
+
+
+_LOGLIK_SHARED = {}
+
+
+def _init_loglik_worker(Y_list, visit_indices, survey_times, kernel_method):
+    _LOGLIK_SHARED.update(Y_list=Y_list, visit_indices=visit_indices,
+                          survey_times=survey_times, kernel_method=kernel_method)
+
+
+def _loglik_block(args):
+    start, stop, W1, W2, sigma2, ell_param = args
+    shared = _LOGLIK_SHARED
+    return observed_model_diagnostics(
+        shared["Y_list"][start:stop], W1, W2, sigma2, ell_param, shared["kernel_method"],
+        shared["survey_times"], shared["visit_indices"][start:stop])["observed_loglikelihood"]
+
+
+def observed_loglikelihood(Y_list, W1, W2, sigma2, ell_param, kernel_method,
+                           survey_times, visit_indices, n_cpus=1):
+    """Observed-data Gaussian log-likelihood (sum over participants) at the given parameters.
+
+    Same computation as `observed_model_diagnostics`. With n_cpus > 1 the participants are split
+    into n_cpus contiguous blocks that are evaluated in parallel.
+    """
+    n = len(Y_list)
+    if n_cpus <= 1 or n < 2 * n_cpus:
+        return observed_model_diagnostics(Y_list, W1, W2, sigma2, ell_param, kernel_method,
+                                          survey_times, visit_indices)["observed_loglikelihood"]
+    bounds = np.linspace(0, n, n_cpus + 1).astype(int)
+    tasks = [(int(a), int(b), W1, W2, sigma2, ell_param) for a, b in zip(bounds[:-1], bounds[1:]) if b > a]
+    with mp.Pool(processes=n_cpus, initializer=_init_loglik_worker,
+                 initargs=(Y_list, visit_indices, survey_times, kernel_method)) as pool:
+        parts = pool.map(_loglik_block, tasks)
+    return float(np.sum(parts))
+
+
 def _invert_kernel_with_jitter(
     K: np.ndarray,
     jitter_schedule: tuple[float, ...] = (1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5),
@@ -631,8 +686,8 @@ def EM_algorithm_gp(
     kernel_method, survey_times, participant_survey_indices,
     Y_obs, participant_original_indices,
     records_meta: Optional[Dict[str, Any]] = None,
-    n_cpus=1, max_iter=100, tol=1e-4, eps=EPSILON_THRESH,
-    diagnostics=None, diagnostic_every=100,
+    n_cpus=1, max_iter=100, tol=None, eps=EPSILON_THRESH,
+    diagnostics=None, diagnostic_every=100, stop_rule="param",
 ):
     """
     Run the EM algorithm for HPPCA with a temporal prior on Z2 (GP or IID).
@@ -675,10 +730,18 @@ def EM_algorithm_gp(
         Number of worker processes for CPU E-step (1 = serial).
     max_iter : int, default 10000
         Maximum number of EM iterations.
-    tol : float, default 1e-4
-        Convergence tolerance on the maximum relative change across parameters.
+    tol : float | None, default None
+        Convergence tolerance for `stop_rule`. None uses the rule's default:
+        1e-4 for "param", 1e-8 for "loglik".
     eps : float, default EPSILON_THRESH
         Small epsilon for relative-error denominators.
+    stop_rule : {"param", "loglik"}, default "param"
+        "param": stop when the maximum entrywise relative change of W1 W1',
+        W2 W2', sigma2 and ell between successive iterations is below tol
+        (the rule used in the paper). "loglik": stop when the relative change
+        of the observed-data log-likelihood, |l(t) - l(t-1)| / (|l(t-1)| + eps),
+        is below tol; this adds one likelihood evaluation per iteration
+        (parallel over n_cpus).
 
     Returns
     -------
@@ -697,11 +760,17 @@ def EM_algorithm_gp(
 
     d1 = W1_init.shape[1]
     d2 = W2_init.shape[1]
+    stop_rule, tol = resolve_stop_rule(stop_rule, tol)
+    use_loglik_rule = stop_rule == "loglik"
 
     if diagnostics is not None:
         diagnostics.update(trace=[], likelihood_seconds=0.0,
                            e_step_seconds=0.0, m_step_seconds=0.0,
-                           stopping_rule="legacy_max_entrywise_relative_covariance_change")
+                           stopping_rule=("observed_loglik_relative_change" if use_loglik_rule
+                                          else "legacy_max_entrywise_relative_covariance_change"),
+                           stop_rule=stop_rule, tol=tol)
+        if use_loglik_rule:
+            diagnostics["stop_loglik_seconds"] = 0.0
     def checkpoint(row, w1, w2, s2, ell, edf=False):
         start = time.perf_counter()
         try:
@@ -740,7 +809,19 @@ def EM_algorithm_gp(
         checkpoint(initial_row, W1, W2, sigma2, ell_param)
         diagnostics["trace"].append(initial_row)
 
-    print(f"\nStarting EM (Kernel: {kernel_method}). n_eff={n_eff}, MaxIter:{max_iter}, Tol:{tol}")
+    print(f"\nStarting EM (Kernel: {kernel_method}). n_eff={n_eff}, MaxIter:{max_iter}, "
+          f"StopRule:{stop_rule}, Tol:{tol}")
+
+    def stop_loglik(w1, w2, s2, ell):
+        start = time.perf_counter()
+        value = observed_loglikelihood(Y_list, w1, w2, s2, ell, kernel_method, survey_times,
+                                       participant_survey_indices, n_cpus=n_cpus)
+        if diagnostics is not None:
+            diagnostics["stop_loglik_seconds"] += time.perf_counter()-start
+        return value
+
+    loglik_prev = stop_loglik(W1, W2, sigma2, ell_param) if use_loglik_rule else None
+    loglik_rel = np.inf
 
     for iteration in range(max_iter):
         print(f"Iter {iteration+1}/{max_iter}...", end=" ")
@@ -775,11 +856,20 @@ def EM_algorithm_gp(
             ell_mre = max_relative_error(ell_param_old, ell_param, eps)
         max_chg = max(W1mre, W2mre, s2mre, ell_mre) if iteration > 0 else np.inf
 
+        if use_loglik_rule:
+            loglik_curr = stop_loglik(W1, W2, sigma2, ell_param)
+            loglik_rel = abs(loglik_curr - loglik_prev) / (abs(loglik_prev) + eps)
+            loglik_prev = loglik_curr
+            criterion = loglik_rel if iteration > 0 else np.inf
+        else:
+            criterion = max_chg
+        stop_now = criterion < tol and iteration > 0
+
         if diagnostics is not None:
             # Count every E/M step, independently of the sparse convergence trace.
             diagnostics["e_step_seconds"] += step_metrics["e_step_seconds"]
             diagnostics["m_step_seconds"] += step_metrics["m_step_seconds"]
-            final_iteration = (max_chg < tol and iteration > 0) or iteration == max_iter-1
+            final_iteration = stop_now or iteration == max_iter-1
             scheduled_checkpoint = iteration == 0 or (diagnostic_every > 0 and (iteration+1) % diagnostic_every == 0)
             if scheduled_checkpoint or final_iteration:
                 def relative_frobenius(old, new):
@@ -791,6 +881,8 @@ def EM_algorithm_gp(
                            covariance2_relative_frobenius=relative_frobenius(W2_old, W2),
                            legacy_max_change=float(max_chg), sigma2=float(sigma2),
                            ell=None if ell_param is None else np.asarray(ell_param).tolist())
+                if use_loglik_rule:
+                    row["loglik_relative_change"] = float(loglik_rel)
                 # The final checkpoint below computes likelihood and EDF together.
                 if not final_iteration:
                     checkpoint(row, W1, W2, sigma2, ell_param)
@@ -800,15 +892,18 @@ def EM_algorithm_gp(
         iter_time = time.time() - start_iter_time
         print(f"MREs — W1: {W1mre:.3e} | W2: {W2mre:.3e} | s2: {s2mre:.3e} | ell: {ell_mre:.3e}")
         print(f"s2={sigma2:.4f}, ell={ell_param}, MaxRelErr={max_chg:.3e}")
+        if use_loglik_rule:
+            print(f"loglik={loglik_prev:.6f}, RelLoglikChange={loglik_rel:.3e}")
         print(f"Time: {iter_time:.2f}s", end=" ")
 
-        if max_chg < tol and iteration > 0:
-            print(f"Converged: iter {iteration+1}, MaxRelErr {max_chg:.2e} < Tol {tol:.1e}")
+        label = "RelLoglikChange" if use_loglik_rule else "MaxRelErr"
+        if stop_now:
+            print(f"Converged: iter {iteration+1}, {label} {criterion:.2e} < Tol {tol:.1e}")
             converged = True
             iteration_num = iteration + 1
             break
         if iteration == max_iter - 1:
-            print(f"Max iters reached ({max_iter}). MaxRelErr {max_chg:.2e}")
+            print(f"Max iters reached ({max_iter}). {label} {criterion:.2e}")
             iteration_num = iteration + 1
 
     W1f, W2f, s2f, ell_pf = W1, W2, sigma2, ell_param
@@ -2130,7 +2225,7 @@ def fit_hppca(
     init_method: str = "algo2_cs",
     n_cpus: int = 1,
     max_iter: int = 10000,
-    tol: float = 1e-4,
+    tol: float | None = None,
     seed: int | None = None,
     subject_id_col: str | int = "subject_id",
     visit_time_col: str | int | None = "visit_time",
@@ -2139,6 +2234,7 @@ def fit_hppca(
     return_latent_dataframe: bool = True,
     diagnostics: dict | None = None,
     diagnostic_every: int = 100,
+    stop_rule: str = "param",
 ):
     """
     Convenience wrapper for fitting HPPCA.
@@ -2210,8 +2306,8 @@ def fit_hppca(
         7. iteration_num : int
             Number of EM iterations actually run.
         8. converged : bool
-            Whether EM stopped because the maximum relative parameter change
-            was below tol.
+            Whether EM stopped because the stopping criterion of `stop_rule`
+            was below tol (False if max_iter was reached first).
         9. W1_init : np.ndarray, shape (p, d1)
             Initial W1 used by EM.
         10. W2_init : np.ndarray, shape (p, d2)
@@ -2255,6 +2351,13 @@ def fit_hppca(
       controls saved convergence/likelihood checkpoints; 0 keeps only the initial,
       first and final points. E/M totals include every iteration, with no per-step
       timing columns in the trace.
+    - Stopping rule: `stop_rule="param"` (default) stops when the maximum
+      entrywise relative change of W1 W1', W2 W2', sigma2 and ell between
+      successive iterations is below `tol` (default 1e-4; the rule used in the
+      paper). `stop_rule="loglik"` stops when the relative change of the
+      observed-data log-likelihood, |l(t) - l(t-1)| / (|l(t-1)| + 1e-15), is
+      below `tol` (default 1e-8); it adds one likelihood evaluation per
+      iteration. `tol=None` selects the rule's default.
     - With `init_method="provided"`, use the explicit W1_init, W2_init,
       sigma2_init and (for a GP) ell_param_init. This permits a separate
       initialization design without changing the EM observation times.
@@ -2264,6 +2367,7 @@ def fit_hppca(
                          "a static-only model (d2 = 0) is not supported.")
     if int(d1) < 0:
         raise ValueError("d1 must be >= 0.")
+    stop_rule, tol = resolve_stop_rule(stop_rule, tol)
 
     if seed is not None:
         np.random.seed(seed)
@@ -2378,7 +2482,8 @@ def fit_hppca(
         Y_obs_tensor, participant_original_indices,
         records_meta=records_meta,
         n_cpus=n_cpus, max_iter=max_iter, tol=tol,
-        diagnostics=diagnostics, diagnostic_every=diagnostic_every
+        diagnostics=diagnostics, diagnostic_every=diagnostic_every,
+        stop_rule=stop_rule,
     )
 
     if return_filled_dataframe:

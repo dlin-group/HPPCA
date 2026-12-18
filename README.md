@@ -28,11 +28,13 @@ result = fit_hppca(
     kernel_method="gp_rbf_single_ell",
     init_method="algo2_cs",
     max_iter=50000,
-    tol=1e-4,
+    tol=1e-3,
     n_cpus=4,
     seed=42,
 )
 ```
+
+To stop on the observed-data log-likelihood instead, pass `stop_rule="loglik"` (its default `tol` is `1e-8`); see [`max_iter`, `tol` and `stop_rule`](#max_iter-tol-and-stop_rule).
 
 ## Output of `fit_hppca`
 
@@ -91,7 +93,7 @@ Detailed output list:
 - `EZ2ij_list`: posterior means of visit-level latent variables. This is a list of length `n_eff`; entry `i` has shape `(d2, J_i)` and is `E[Z2_i | data]`. Its columns correspond to `participant_survey_indices[i]`.
 - `Y_filled_out`: data after filling missing values using the fitted model. Its type and dimensions depend on the input and `return_filled_dataframe`.
 - `iteration_num`: number of EM iterations actually run; integer.
-- `converged`: whether EM stopped because the maximum relative parameter change was below `tol`; Boolean.
+- `converged`: whether EM stopped because the `stop_rule` criterion fell below `tol` (False if `max_iter` was reached first); Boolean.
 - `W1_init`: initial `W1` used by EM; shape `(p, d1)`.
 - `W2_init`: initial `W2` used by EM; shape `(p, d2)`.
 - `sigma2_init`: initial observation noise variance used by EM; scalar `float`.
@@ -162,20 +164,31 @@ Suggested starting point: use `"gp_rbf_single_ell"` for smooth longitudinal data
 
 Suggested starting point: use `"algo2_cs"` unless you specifically want to compare initializers.
 
-### `max_iter` and `tol`
+### `max_iter`, `tol` and `stop_rule`
 
 The EM algorithm can require many iterations, especially with missing data, larger latent dimensions, or GP length-scale updates.
+
+`stop_rule` chooses the convergence criterion and `tol` its threshold:
+
+- `stop_rule="param"` (default): stop when the largest entrywise relative change of `W1 W1'`, `W2 W2'`, `sigma2` and `ell` between successive iterations is below `tol`. Its default `tol=1e-4` is the setting used for all results in the paper and is conservative.
+- `stop_rule="loglik"`: stop when the relative change of the observed-data log-likelihood, `|l(t) - l(t-1)| / (|l(t-1)| + 1e-15)`, is below `tol` (default `1e-8` for this rule). Each iteration then also evaluates the log-likelihood, in parallel over `n_cpus`. Do not loosen this threshold to `1e-6` or more: such thresholds stop too early.
+
+With `tol=None` (the default), `tol` is `1e-4` for `"param"` and `1e-8` for `"loglik"`.
 
 Suggested values:
 
 - `max_iter=50000`
-- `tol=1e-4`
+- `tol=1e-3` with the default `stop_rule="param"`
 
-For quick smoke tests or examples, use a much smaller `max_iter` such as `3` or `10`. For real analyses, use the suggested values above and check the reported convergence status.
+In the paper's simulations (see Web Appendix E.13), relaxing `tol` from `1e-4` to `1e-3` roughly halved the number of iterations, while the total observed-data log-likelihood stayed within 0.17 units and `ell` within 0.22% of the `tol=1e-4` solution. The log-likelihood rule with `tol=1e-8` stopped after roughly 500 to 1,000 iterations, within 0.34 log-likelihood units and 0.18% in `ell`; a threshold of `1e-6` stopped too early (up to 27 log-likelihood units short, with `ell` off by about 1.5%). Use `tol=1e-4` with `stop_rule="param"` to reproduce the paper's results.
+
+For quick smoke tests or examples, use a much smaller `max_iter` such as `3` or `10`. For real analyses, use the suggested values above and check the reported convergence status (`converged`).
+
+`scripts/fit_real_data.py` exposes the same choice as `--stop_rule {param,loglik}` and `--tol`.
 
 ### `n_cpus`
 
-`n_cpus` controls parallelization of the E-step across participants.
+`n_cpus` controls parallelization of the E-step across participants (and of the per-iteration log-likelihood under `stop_rule="loglik"`).
 
 - `n_cpus=1`: Run serially. This is easiest for debugging and avoids multiprocessing overhead.
 - `n_cpus>1`: Use multiprocessing across participants. This is usually faster for larger datasets.

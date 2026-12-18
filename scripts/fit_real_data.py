@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from hppca import fit_hppca
+from hppca.hppca_method import resolve_stop_rule
 
 
 def _parse_optional_col_name(col_name: str | None) -> str | None:
@@ -142,7 +143,11 @@ def save_hppca_npz_padded(
 
 parser = argparse.ArgumentParser(description="Fit HPPCA on real tabular longitudinal data from CSV.")
 parser.add_argument("--iter", type=int, default=5, help="Maximum number of EM iterations")
-parser.add_argument("--tol", type=float, default=1e-4, help="Convergence tolerance")
+parser.add_argument("--tol", type=float, default=None,
+                    help="Convergence tolerance (default: 1e-4 for --stop_rule param, 1e-8 for loglik)")
+parser.add_argument("--stop_rule", type=str, default="param", choices=["param", "loglik"],
+                    help="EM stopping rule: max relative parameter change (param, default) or "
+                         "relative change of the observed-data log-likelihood (loglik)")
 parser.add_argument("--d1", type=int, default=2, help="Latent dimension for Z1i")
 parser.add_argument("--d2", type=int, default=2, help="Latent dimension for Z2ij")
 parser.add_argument("--survey_times", type=float, nargs="+", default=None,
@@ -187,7 +192,7 @@ if not os.path.exists(savepath):
 d1, d2 = args.d1, args.d2
 seed = args.seed
 iters = args.iter
-tol = args.tol
+stop_rule, tol = resolve_stop_rule(args.stop_rule, args.tol)
 n_cpus = args.n_cpus
 kernel_method = args.kernel_method
 data_label = args.data_label
@@ -262,6 +267,7 @@ start_time = time.time()
     n_cpus=n_cpus,
     max_iter=iters,
     tol=tol,
+    stop_rule=stop_rule,
     seed=seed,
     subject_id_col=subject_id_col,
     visit_time_col=visit_time_col,
@@ -282,7 +288,8 @@ print(f"Final sigma2: {sigma2_final:.6f}")
 print(f"Inferred timeline length J={J}")
 
 filename_base = (
-    f"{data_label}_{args.init_method}_{kernel_method}_iter{iters}_tol{tol}_"
+    f"{data_label}_{args.init_method}_{kernel_method}_iter{iters}_"
+    f"{'' if stop_rule == 'param' else 'stop' + stop_rule + '_'}tol{tol}_"
     f"n{n_orig}_J{J}_p{p}_d1{d1}_d2{d2}_r{missing_rate:.4f}_sd{seed}"
 )
 
@@ -310,6 +317,7 @@ results_for_csv = {
     "total_time": total_time,
     "seed": seed,
     "tol": tol,
+    "stop_rule": stop_rule,
     "n_cpus": n_cpus,
 }
 
