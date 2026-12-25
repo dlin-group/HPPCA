@@ -5,27 +5,36 @@ One script per experiment. Each task is one replicate (seed) of one cell; `--lis
 script as a Slurm array (`sbatch --array=1-<N> -c 3 --mem=<M> <script>`). Results are written under
 `$HPPCA_PROJECT_DIR/sim_results/` (default: the current directory). `PYTHON` selects the Python interpreter;
 LFM needs R with the pinned `mfaces` library (`HPPCA_RSCRIPT`, `HPPCA_R_LIBRARY`; see
-`../section_3_2_method_comparison/LFM_mFACEs.md`). `HPPCA_SMALL=1` runs the small-scale mode (n = 200, p = 20,
+`../method_comparison/LFM_mFACEs.md`). `HPPCA_SMALL=1` runs the small-scale mode (n = 200, p = 20,
 at most 300 EM iterations, 2 replicates), which checks that the pipeline runs; its numbers are not the paper's.
 
-| Script | Paper | Tasks | Methods |
+| Script | Paper (revised version) | Tasks | Methods |
 |---|---|---|---|
-| `sec3_1_hppca_regular.sh` | Section 3.1, Table 1, Figure 1 (HPPCA, PPCA, mFPCA), Section 3.4, Web Tables 1-2 | 3600 | HPPCA (IID, RBF, Matern kernels), PPCA, mFPCA |
-| `sec3_2_lfm_regular.sh` | Section 3.2, Figure 1 (LFM), regular visits | 1200 | LFM on the data of `sec3_1` (run that first) |
-| `sec3_2_irregular_p50.sh` | Section 3.2, Web Table 5 | 600 | all five methods, irregular visit times, p = 50 |
-| `sec3_2_irregular_p10_p30.sh` | Section 3.2, Web Appendix F.2, Web Table 6 | 1200 | all five methods, p = 10, 30 |
-| `sec3_2_lfm_dgm.sh` | Section 3.3, Table 2, Web Table 7 (LFM-generated data) | 1800 | all five methods |
-| `sec3_2_mfpca_dgm.sh` | Section 3.3, Table 2, Web Table 7 (Karhunen-Loeve data) | 1800 | all five methods |
-| `sec3_3_lds_ar1.sh` | Section 3.3, Figure 2, Web Figure 1 | 1800 | HPPCA, PPCA, mFPCA (LFM: `revision_2026` `s6c`) |
-| `webC2_lds_ar2.sh` | Web Appendix C.2, Web Figure 2 | 600 | HPPCA, PPCA, mFPCA (LFM: `revision_2026` `s6c`) |
-| `webF_equal_capacity_q12.sh` | Web Appendix F.4, Web Table 8 | 600 | all methods at matched capacity |
-| `webF_q20_structural.sh` | Web Appendix F.4, Web Table 9 | 300 | HPPCA variants, PPCA, mFPCA, LFM |
+| `hppca_regular.sh` | Section 3.1, Figure 1 (entry-wise MCAR, RBF); Web Figure 3 (entry-wise MCAR, Matern-5/2); Web Table 5 (regular visits); the Initializer-1 fits of Web Appendix E.12 and the iteration histories of Web Appendix E.13 | 3600 | HPPCA (IID, RBF, Matern kernels), PPCA, mFPCA |
+| `lfm_regular.sh` | Section 3.2, Web Table 5 (LFM, regular visits) | 1200 | LFM on the data of `hppca_regular.sh` (run that first) |
+| `irregular_p50.sh` | Section 3.2, Figure 2(A), Web Figure 5(A), Web Appendix E.7, Web Table 5, Web Figure 6 (p = 50); the n = 1000 cell of Web Figure 4; Web Appendices E.12 (irregular cell) and E.13 | 600 | all five methods, irregular visit times, p = 50 |
+| `irregular_p10_p30.sh` | Web Appendix E.7, Web Table 6, Web Figure 6 (p = 10, 30) | 1200 | all five methods, p = 10, 30 |
+| `lfm_generated.sh` | Web Appendix E.9, Web Table 8, Web Figure 6(B) (LFM-generated data) | 1800 | all five methods |
+| `mfpca_generated.sh` | Figure 2(C), Web Figure 5(C), Web Appendix E.9, Web Table 8, Web Figure 6(C) (Karhunen-Loeve data) | 1800 | all five methods |
+| `ar1.sh` | Figure 2(B) and Web Figure 5(B) (rho = 0.6), Web Appendix E.8, Web Table 7 panel A | 1800 | HPPCA, PPCA, mFPCA (LFM: `run_experiment.py s6c`) |
+| `ar2.sh` | Web Appendix E.8, Web Table 7 panel B | 600 | HPPCA, PPCA, mFPCA (LFM: `run_experiment.py s6c`) |
+| `equal_capacity_q12.sh` | Web Appendix E.10, Web Table 9 | 600 | all methods at matched capacity |
 
-The simulations added in the revision (missingness mechanisms, ordinal outcomes, multiple starts, run time,
+Web Table 10 (Web Appendix E.11) and the Matern-5/2 paragraph of Web Appendix E.12 compare Initializer 1,
+Initializer 2 and random starts; they are unchanged from the first submission and have no driver here. They are
+reproduced with `../hppca_regular/simulate_and_fit_hppca.py --init_method {random,algo1,algo2_cs}` over
+J = 5 (d1 = d2 = 2) and J = 10 (d1 = d2 = 4), missing 0, 0.1, 0.3, 0.5, seeds 1-100, n = 1000, p = 50,
+sigma2 = 0.25, `--ell_true 10` and `--kernel_method gp_rbf_single_ell` (Web Table 10) or
+`gp_matern52_single_ell` (E.12), tolerance 1e-4 and at most 50000 iterations, and summarized with
+`../hppca_regular/summarize_simulate_and_fit_hppca_init.R`. These runs used the package version of the
+first submission. Web Table 4 (Web Appendix E.6) and Web Table 12 (Web Appendix F) involve no simulation.
+
+The simulations added in the revision (missingness mechanisms, the Matern version of Figure 1, coverage,
+ordinal outcomes, diagonal noise, multiple starts, observed information, sample size and run time,
 dimension-specific length-scales, LFM on the AR data, choice of d1 and d2) are run with
-`../revision_2026/run_experiment.py`; see `../revision_2026/README.md`. All seeds are listed in
-`../revision_2026/seeds.csv`.
+`../run_experiment.py`. `../README.md` lists every figure and table with its commands, and `../seeds.csv` lists all
+seeds.
 
-Plots: `../section_3_3_lds/plot_comparison_methods_avgMSE_lds.py --J 5` (Figure 2) and `--J 10` (Web Figure 1),
-`../web_appendix_c2_lds_ar2/plot_comparison_methods_avgMSE_lds_ar2.py` (Web Figure 2); both include LFM when its
-rows are in the combined CSV.
+Figures: the R scripts in `../figures/` draw Figures 1-2 and Web Figures 1-6 from aggregate CSV files
+(`../figures/README.md`). `../ar_dynamics/plot_comparison_methods_avgMSE_lds.py` and
+`..._lds_ar2.py` draw Python boxplots of the AR results from the output of the AR summaries.
