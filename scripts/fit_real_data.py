@@ -148,6 +148,9 @@ parser.add_argument("--tol", type=float, default=None,
 parser.add_argument("--stop_rule", type=str, default="param", choices=["param", "loglik"],
                     help="EM stopping rule: max relative parameter change (param, default) or "
                          "relative change of the observed-data log-likelihood (loglik)")
+parser.add_argument("--noise", type=str, default="iso", choices=["iso", "diag"],
+                    help="Residual variance: one sigma2 for all features (iso, the paper's model, default) or "
+                         "feature-specific psi_k (diag)")
 parser.add_argument("--d1", type=int, default=2, help="Latent dimension for Z1i")
 parser.add_argument("--d2", type=int, default=2, help="Latent dimension for Z2ij")
 parser.add_argument("--survey_times", type=float, nargs="+", default=None,
@@ -268,6 +271,7 @@ start_time = time.time()
     max_iter=iters,
     tol=tol,
     stop_rule=stop_rule,
+    noise=args.noise,
     seed=seed,
     subject_id_col=subject_id_col,
     visit_time_col=visit_time_col,
@@ -284,12 +288,16 @@ n_eff = len(Y_list)
 
 print(f"\n--- EM Finished ({kernel_method}) ---")
 print(f"Time: {total_time:.2f}s. Converged: {converged} in {iteration_num} iterations.")
-print(f"Final sigma2: {sigma2_final:.6f}")
+if np.ndim(sigma2_final) == 0:
+    print(f"Final sigma2: {sigma2_final:.6f}")
+else:
+    print(f"Final psi_k: mean {np.mean(sigma2_final):.6f}, min {np.min(sigma2_final):.6f}, max {np.max(sigma2_final):.6f}")
 print(f"Inferred timeline length J={J}")
 
 filename_base = (
     f"{data_label}_{args.init_method}_{kernel_method}_iter{iters}_"
     f"{'' if stop_rule == 'param' else 'stop' + stop_rule + '_'}tol{tol}_"
+    f"{'' if args.noise == 'iso' else 'noise' + args.noise + '_'}"
     f"n{n_orig}_J{J}_p{p}_d1{d1}_d2{d2}_r{missing_rate:.4f}_sd{seed}"
 )
 
@@ -308,8 +316,8 @@ results_for_csv = {
     "d1": d1,
     "d2": d2,
     "missing_rate": missing_rate,
-    "sigma2_final": sigma2_final,
-    "sigma2_init": sigma2_init_used,
+    "sigma2_final": sigma2_final if np.ndim(sigma2_final) == 0 else float(np.mean(sigma2_final)),
+    "sigma2_init": sigma2_init_used if np.ndim(sigma2_init_used) == 0 else float(np.mean(sigma2_init_used)),
     "ell_init": _fmt_ell(ell_param_init_used, precision=6),
     "ell_final": _fmt_ell(ell_param_final, precision=6),
     "converged": converged,
@@ -318,8 +326,12 @@ results_for_csv = {
     "seed": seed,
     "tol": tol,
     "stop_rule": stop_rule,
+    "noise": args.noise,
     "n_cpus": n_cpus,
 }
+if args.noise == "diag":
+    # sigma2_final / sigma2_init above are the means of psi_k; the vector is also in the .npz bundle
+    results_for_csv["psi_final"] = ";".join(f"{v:.6g}" for v in np.ravel(sigma2_final))
 
 results_df = pd.DataFrame([results_for_csv])
 results_filename_csv = os.path.join(savepath, f"{filename_base}_results.csv")

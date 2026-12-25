@@ -2,9 +2,9 @@
 
 Hierarchical Probabilistic Principal Component Analysis (HPPCA) for longitudinal data with item-level missingness and Gaussian-process temporal latent factors.
 
-This directory is the package-oriented version of the research code in `../hppca`.
-
-See `examples/` for small runnable examples and `scripts/` for command-line workflows. Simulation code is in `simulations/`.
+This repository holds the `hppca` Python package (`src/hppca/`), small runnable examples (`examples/`), a command-line
+fitting script (`scripts/fit_real_data.py`) and the code of the simulation studies of the paper (`simulations/`;
+[`simulations/README.md`](simulations/README.md) maps every figure and table to its scripts).
 
 ## Install
 
@@ -83,11 +83,13 @@ The default output can be unpacked as:
 ) = fit_hppca(...)
 ```
 
+Feature-specific residual variances: by default (`noise="iso"`) the model has one residual variance `sigma2` for all features, as in the paper. `fit_hppca(..., noise="diag")` instead fits `diag(psi_1, ..., psi_p)`. The E-step weights become `1/psi_k`, each `psi_k` gets its own M-step update (floored at `1e-3` times the mean of the `psi_k` to avoid Heywood cases), and the loading and length-scale updates are unchanged. EM starts from `psi_k = sigma2_hat` of the chosen initializer; with `init_method="provided"`, `sigma2_init` may be a scalar or a length-`p` array. The model then has `p - 1` more parameters than with `noise="iso"`. Web Appendix C.4 of the paper gives the EM updates and Web Table 3 (panel B) the simulation results. In `scripts/fit_real_data.py` the option is `--noise diag`; the results CSV then reports the mean of the `psi_k` as `sigma2_final` and lists them in `psi_final`, and the `.npz` bundle stores the vector.
+
 Detailed output list:
 
 - `W1f`: final loading matrix for the participant-level latent factor `Z1`; shape `(p, d1)`.
 - `W2f`: final loading matrix for the visit-level temporal latent factor `Z2`; shape `(p, d2)`.
-- `s2f`: final observation noise variance, also called `sigma2`; scalar `float`.
+- `s2f`: final observation noise variance, also called `sigma2`; scalar `float` (a length-`p` array for `noise="diag"`).
 - `ell_pf`: final GP length-scale parameter. It is `None` for `"gp_iid"`, a scalar `float` for `*_single_ell`, and a NumPy array with shape `(d2,)` for `*_multi_ell`.
 - `EZ1i_list`: posterior means of participant-level latent variables. This is a list of length `n_eff`; entry `i` has shape `(d1,)` and is `E[Z1_i | data]`.
 - `EZ2ij_list`: posterior means of visit-level latent variables. This is a list of length `n_eff`; entry `i` has shape `(d2, J_i)` and is `E[Z2_i | data]`. Its columns correspond to `participant_survey_indices[i]`.
@@ -96,7 +98,7 @@ Detailed output list:
 - `converged`: whether EM stopped because the `stop_rule` criterion fell below `tol` (False if `max_iter` was reached first); Boolean.
 - `W1_init`: initial `W1` used by EM; shape `(p, d1)`.
 - `W2_init`: initial `W2` used by EM; shape `(p, d2)`.
-- `sigma2_init`: initial observation noise variance used by EM; scalar `float`.
+- `sigma2_init`: initial observation noise variance used by EM; scalar `float` (a length-`p` array for `noise="diag"`).
 - `ell_param_init`: initial GP length-scale parameter. It follows the same convention as `ell_pf`: `None`, scalar, or shape `(d2,)`.
 - `Y_list`: internal participant-level observed-data matrices used by EM. This is a list of length `n_eff`; entry `i` has shape `(p, J_i)`.
 - `participant_survey_indices`: list of length `n_eff`; entry `i` has shape `(J_i,)` and maps columns of `Y_list[i]` and `EZ2ij_list[i]` back to positions in `survey_times`.
@@ -184,7 +186,7 @@ In the paper's simulations (see Web Appendix E.13), relaxing `tol` from `1e-4` t
 
 For quick smoke tests or examples, use a much smaller `max_iter` such as `3` or `10`. For real analyses, use the suggested values above and check the reported convergence status (`converged`).
 
-`scripts/fit_real_data.py` exposes the same choice as `--stop_rule {param,loglik}` and `--tol`.
+`scripts/fit_real_data.py` exposes the same choice as `--stop_rule {param,loglik}` and `--tol`. The rules work with either residual variance (`noise="iso"` or `"diag"`).
 
 ### `n_cpus`
 

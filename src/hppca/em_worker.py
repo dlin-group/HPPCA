@@ -187,7 +187,7 @@ def _execute_e_step_logic(
     Y_i,                       # (p, J_i) participant-specific matrix (NaNs allowed)
     orig_idx,                  # original participant index in Y_obs_full (0..n_orig-1)
     W1, W2,                    # (p,d1), (p,d2)
-    sigma2,                    # scalar
+    sigma2,                    # scalar (noise="iso") or (p,) array of psi_k (noise="diag")
     ell_param,                 # float or (d2,)
     kernel_method,             # str: "...single_ell"/"...multi_ell"/"...iid" (+ rbf/matern52)
     survey_times,              # (J,)
@@ -257,6 +257,13 @@ def _execute_e_step_logic(
     b1 = np.zeros(d1)
     b2_stack = np.zeros(J_i * d2)
 
+    # noise="diag": sigma2 is the (p,) vector psi. Each observed row is
+    # weighted by 1/psi_k here, so the divisions by sigma2 below use 1.0.
+    diag_noise = np.ndim(sigma2) > 0
+    if diag_noise:
+        psi_vec = np.asarray(sigma2, dtype=float)
+        inv_psi = 1.0 / psi_vec
+
     for j_col in range(J_i):
         Y_ij = Y_i[:, j_col]
         obs = ~np.isnan(Y_ij)
@@ -264,6 +271,18 @@ def _execute_e_step_logic(
         Yp = Y_ij[obs]
         W1p = W1[obs, :]
         W2p = W2[obs, :]
+        if diag_noise:
+            w_obs = inv_psi[obs]
+            Yp = Yp * w_obs
+            W1p_w = W1p * w_obs[:, None]
+            W2p_w = W2p * w_obs[:, None]
+            OmA_lik += W1p_w.T @ W1p
+            b1 += W1p.T @ Yp
+            s, e = j_col * d2, (j_col + 1) * d2
+            OmB_lik[:, s:e] = W1p_w.T @ W2p
+            OmD_lik[s:e, s:e] = W2p_w.T @ W2p
+            b2_stack[s:e] = W2p.T @ Yp
+            continue
 
         W1pT_W1p = W1p.T @ W1p if Yp.size > 0 else np.zeros((d1, d1))
         W1pT_W2p = W1p.T @ W2p if Yp.size > 0 else np.zeros((d1, d2))
@@ -280,6 +299,8 @@ def _execute_e_step_logic(
             b2_stack[s:e] = W2p.T @ Yp
 
     OmA_prior = np.eye(d1)
+    if diag_noise:
+        sigma2 = 1.0  # weights already applied above
     OmA = OmA_prior + OmA_lik / sigma2
     OmD = OmD_lik / sigma2 + prior_prec_Z2
     OmB = OmB_lik / sigma2
@@ -337,6 +358,7 @@ def _execute_e_step_logic(
     # E[Y_ij^T Y_ij] terms for the sigma2 M-step. The W-dependent
     # reconstruction terms are evaluated after the new loadings are solved.
     sYpYp = sTrEYmYmT = 0.0
+    eyy_vec_i = np.zeros(p) if diag_noise else None  # per-feature E[Y_ijk^2], noise="diag"
 
     Sigma_Z1Z1 = Sigma[:d1, :d1]
 
@@ -379,7 +401,10 @@ def _execute_e_step_logic(
                 VarYm += W1m @ Sigma_Z1Z1 @ W1m.T
                 VarYm += W1m @ Sigma_Z1Z2 @ W2m.T + W2m @ Sigma_Z2Z1 @ W1m.T
 
-            add_identity_dbl(VarYm, sigma2)
+            if diag_noise:
+                VarYm[np.diag_indices_from(VarYm)] += psi_vec[miss]
+            else:
+                add_identity_dbl(VarYm, sigma2)
             EYmYmT = VarYm + outer_prod_dbl(EY_m, EY_m)
         else:
             EYmZ1T = np.zeros((0, d1))
@@ -390,6 +415,10 @@ def _execute_e_step_logic(
             sYpYp += Yp.T @ Yp
 
         sTrEYmYmT += np.trace(EYmYmT)
+        if diag_noise:
+            eyy_vec_i[obs] += Yp ** 2
+            if np.any(miss):
+                eyy_vec_i[miss] += np.diag(EYmYmT)
 
         # accumulate G terms with your vectorized helper (uses globals set by construct_index_mapping)
         #idx_map_j = index_maps_i[j]
@@ -412,6 +441,10 @@ def _execute_e_step_logic(
 
     eyy_s2_i = sYpYp + sTrEYmYmT
     den_s2_i = p * J_i if p * J_i > 0 else 1.0
+    if diag_noise:
+        # per-feature numerators; each feature is recorded or imputed at all J_i visits
+        eyy_s2_i = eyy_vec_i
+        den_s2_i = float(J_i)
 
     return (
         i_part, eyy_s2_i, den_s2_i,

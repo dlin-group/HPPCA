@@ -68,6 +68,9 @@ def observed_model_diagnostics(Y_list, W1, W2, sigma2, ell_param,
     d1, d2 = W1.shape[1], W2.shape[1]
     joint = np.hstack([W1, W2])
     cache, loglik, edfs = {}, 0.0, []
+    diag_noise = np.ndim(sigma2) > 0  # noise="diag": sigma2 is the (p,) vector psi
+    if diag_noise:
+        psi_vec = np.asarray(sigma2, dtype=float)
     for y, visits in zip(Y_list, visit_indices):
         visits = np.asarray(visits, dtype=int)
         j = len(visits)
@@ -87,17 +90,30 @@ def observed_model_diagnostics(Y_list, W1, W2, sigma2, ell_param,
             cache[key] = precision, logdet_prior
         precision, logdet_prior = cache[key]
         omega, rhs, y2, count = precision.copy(), np.zeros(d1+j*d2), 0.0, 0
+        logdet_noise = 0.0
         for v in range(j):
             mask = np.isfinite(y[:, v])
             values, design = y[mask, v], joint[mask]
             ids = np.r_[np.arange(d1), d1+v*d2+np.arange(d2)]
+            if diag_noise:
+                w = 1.0/psi_vec[mask]
+                omega[np.ix_(ids, ids)] += design.T@(design*w[:, None])
+                rhs[ids] += design.T@(values*w)
+                y2 += values@(values*w)
+                logdet_noise += np.log(psi_vec[mask]).sum()
+                count += len(values)
+                continue
             omega[np.ix_(ids, ids)] += design.T@design/sigma2
             rhs[ids] += design.T@values/sigma2
             y2 += values@values
             count += len(values)
         factor = cho_factor(omega, lower=True)
-        logdet = count*np.log(sigma2)+logdet_prior+2*np.log(np.diag(factor[0])).sum()
-        loglik -= .5*(count*np.log(2*np.pi)+logdet+y2/sigma2-rhs@cho_solve(factor, rhs))
+        if diag_noise:
+            logdet = logdet_noise+logdet_prior+2*np.log(np.diag(factor[0])).sum()
+            loglik -= .5*(count*np.log(2*np.pi)+logdet+y2-rhs@cho_solve(factor, rhs))
+        else:
+            logdet = count*np.log(sigma2)+logdet_prior+2*np.log(np.diag(factor[0])).sum()
+            loglik -= .5*(count*np.log(2*np.pi)+logdet+y2/sigma2-rhs@cho_solve(factor, rhs))
         if compute_edf:
             edfs.append(float(len(rhs)-np.trace(cho_solve(factor, precision))))
     result = {"observed_loglikelihood": float(loglik)}
@@ -321,6 +337,26 @@ def _process_participant_e_step_serial_wrapper(args_tuple):
                                  pw, Jiw, d1w, d2w)
 
 
+PSI_FLOOR_RELATIVE = 1e-3
+
+
+def _psi_floor(psi_raw):
+    """Lower bound for feature-specific residual variances (noise="diag").
+
+    psi_k is floored at PSI_FLOOR_RELATIVE (1e-3) times the mean of the
+    unfloored updates, and never below 10 * EPSILON_THRESH. This prevents a
+    variance from collapsing to zero (a Heywood case), where 1/psi_k would
+    diverge in the E-step.
+    """
+    mean_psi = float(np.mean(np.clip(psi_raw, 0.0, None)))
+    return max(PSI_FLOOR_RELATIVE * mean_psi, EPSILON_THRESH * 10)
+
+
+def _noise_summary(sigma2):
+    """Scalar summary for printing and traces: sigma2, or mean psi_k."""
+    return float(np.mean(sigma2)) if np.ndim(sigma2) > 0 else float(sigma2)
+
+
 # ---- Main EM Step Function (onestep_em_gp) ---
 def onestep_em_gp(
     Y_list,
@@ -350,8 +386,8 @@ def onestep_em_gp(
         Loading matrix for Z1 (survey-invariant latent), shape (p, d1).
     W2 : np.ndarray
         Loading matrix for Z2 (time-varying latent), shape (p, d2).
-    sigma2 : float
-        Observation noise variance.
+    sigma2 : float | np.ndarray
+        Observation noise variance; a (p,) array of psi_k for noise="diag".
     ell_param : float | np.ndarray
         GP length-scale parameter(s).
         - If kernel_method contains "single_ell": a scalar float.
@@ -385,8 +421,8 @@ def onestep_em_gp(
         Updated W1, shape (p, d1).
     W2_new : np.ndarray
         Updated W2, shape (p, d2).
-    sigma2_new : float
-        Updated noise variance.
+    sigma2_new : float | np.ndarray
+        Updated noise variance (same type/shape as `sigma2`).
     ell_param_new : float | np.ndarray
         Updated length-scale(s), same type/shape as input ell_param.
     EZ1i_list : list[np.ndarray]
@@ -525,7 +561,17 @@ def onestep_em_gp(
 
     # ---- M-step: update sigma2 ----
     sigma2_new = sigma2
-    if tot_den_s2 > EPSILON_THRESH:
+    if np.ndim(sigma2) > 0:
+        # noise="diag": psi_k = [E YY^T - 2 W G^T + W Omega W^T]_kk / N, with N the
+        # total number of visits. The W update above is unchanged because the
+        # weight 1/psi_k multiplies the whole k-th row of the objective.
+        if tot_den_s2 > EPSILON_THRESH and np.ndim(tot_eyy_s2) > 0:
+            W_tilde_s2 = np.hstack([W1_new, W2_new])
+            cross_k = np.sum(W_tilde_s2 * G_tot, axis=1)
+            quad_k = np.einsum("ij,jk,ik->i", W_tilde_s2, Om_b, W_tilde_s2)
+            psi_raw = (np.asarray(tot_eyy_s2) - 2.0 * cross_k + quad_k) / tot_den_s2
+            sigma2_new = np.maximum(psi_raw, _psi_floor(psi_raw))
+    elif tot_den_s2 > EPSILON_THRESH:
         W_tilde_s2 = np.hstack([W1_new, W2_new])
         cross_term = float(np.sum(W_tilde_s2 * G_tot))
         quad_term = float(np.trace((W_tilde_s2.T @ W_tilde_s2) @ Om_b))
@@ -701,8 +747,9 @@ def EM_algorithm_gp(
         Initial loading matrix for Z1 (participant-level), shape (p, d1).
     W2_init : np.ndarray
         Initial loading matrix for Z2 (participant×time), shape (p, d2).
-    sigma2_init : float
-        Initial observation noise variance σ² (> 0).
+    sigma2_init : float | np.ndarray
+        Initial observation noise variance σ² (> 0). A length-p array selects
+        feature-specific residual variances psi_k (noise="diag").
     ell_param_init : float | np.ndarray | None
         Kernel hyperparameter(s) for the Z2 temporal prior:
           - "gp_*_single_ell": float length-scale ℓ.
@@ -747,7 +794,7 @@ def EM_algorithm_gp(
     -------
     W1f : np.ndarray         # (p, d1)
     W2f : np.ndarray         # (p, d2)
-    s2f : float              # final σ²
+    s2f : float | np.ndarray # final σ² (scalar), or psi of shape (p,) for noise="diag"
     ell_pf : float | np.ndarray | None
     EZ1i_list : list[np.ndarray]     # length n_eff, each (d1,)
     EZ2ij_list : list[np.ndarray]    # length n_eff, each (d2, J_i)
@@ -787,6 +834,8 @@ def EM_algorithm_gp(
     n_eff = len(Y_list)
 
     W1, W2, sigma2 = W1_init.copy(), W2_init.copy(), sigma2_init
+    if np.ndim(sigma2) > 0:
+        sigma2 = np.asarray(sigma2, dtype=float).copy()
     if "single_ell" in kernel_method:
         ell_param = ell_param_init
     elif "multi_ell" in kernel_method:
@@ -803,7 +852,7 @@ def EM_algorithm_gp(
 
     em_start = time.perf_counter()
     if diagnostics is not None:
-        initial_row = dict(iteration=0, sigma2=float(sigma2),
+        initial_row = dict(iteration=0, sigma2=_noise_summary(sigma2),
                            ell=None if ell_param is None else np.asarray(ell_param).tolist(),
                            em_elapsed_seconds=0.0)
         checkpoint(initial_row, W1, W2, sigma2, ell_param)
@@ -826,7 +875,7 @@ def EM_algorithm_gp(
     for iteration in range(max_iter):
         print(f"Iter {iteration+1}/{max_iter}...", end=" ")
         start_iter_time = time.time()
-        W1_old, W2_old, sigma2_old = W1.copy(), W2.copy(), sigma2
+        W1_old, W2_old, sigma2_old = W1.copy(), W2.copy(), (sigma2.copy() if np.ndim(sigma2) > 0 else sigma2)
         ell_param_old = ell_param.copy() if isinstance(ell_param, np.ndarray) else ell_param
 
         step_metrics = {} if diagnostics is not None else None
@@ -879,7 +928,7 @@ def EM_algorithm_gp(
                            processed_subjects=step_metrics["processed_subjects"],
                            covariance1_relative_frobenius=relative_frobenius(W1_old, W1),
                            covariance2_relative_frobenius=relative_frobenius(W2_old, W2),
-                           legacy_max_change=float(max_chg), sigma2=float(sigma2),
+                           legacy_max_change=float(max_chg), sigma2=_noise_summary(sigma2),
                            ell=None if ell_param is None else np.asarray(ell_param).tolist())
                 if use_loglik_rule:
                     row["loglik_relative_change"] = float(loglik_rel)
@@ -891,7 +940,8 @@ def EM_algorithm_gp(
 
         iter_time = time.time() - start_iter_time
         print(f"MREs — W1: {W1mre:.3e} | W2: {W2mre:.3e} | s2: {s2mre:.3e} | ell: {ell_mre:.3e}")
-        print(f"s2={sigma2:.4f}, ell={ell_param}, MaxRelErr={max_chg:.3e}")
+        print(f"s2={sigma2:.4f}, ell={ell_param}, MaxRelErr={max_chg:.3e}" if np.ndim(sigma2) == 0
+              else f"psi mean={np.mean(sigma2):.4f} [min {np.min(sigma2):.4f}, max {np.max(sigma2):.4f}], ell={ell_param}, MaxRelErr={max_chg:.3e}")
         if use_loglik_rule:
             print(f"loglik={loglik_prev:.6f}, RelLoglikChange={loglik_rel:.3e}")
         print(f"Time: {iter_time:.2f}s", end=" ")
@@ -2235,9 +2285,24 @@ def fit_hppca(
     diagnostics: dict | None = None,
     diagnostic_every: int = 100,
     stop_rule: str = "param",
+    noise: str = "iso",
 ):
     """
     Convenience wrapper for fitting HPPCA.
+
+    Residual variance
+    -----------------
+    noise : {"iso", "diag"}, default "iso"
+        "iso" fits the model of the paper, with a common residual variance
+        sigma2 (unchanged from version 1.1.0). "diag" replaces sigma2 * I_p by
+        diag(psi_1, ..., psi_p): the E-step weights become 1/psi_k, psi_k gets
+        its own M-step update (floored at 1e-3 times the mean psi; see
+        `_psi_floor`), and the loading and length-scale updates are unchanged.
+        All initializers return a scalar sigma2_hat and EM starts from
+        psi_k = sigma2_hat. With init_method="provided", sigma2_init may be a
+        scalar or a length-p array. For "diag", `s2f` and `sigma2_init` in the
+        output are length-p arrays, and a model-size count adds p - 1
+        parameters to the "iso" count.
 
     The input can be either the original 3D tensor representation or tabular
     visit records. The tabular path builds ragged participant lists directly and
@@ -2282,8 +2347,8 @@ def fit_hppca(
             Final loading matrix for participant-level latent factors Z1.
         1. W2f : np.ndarray, shape (p, d2)
             Final loading matrix for visit-level latent factors Z2.
-        2. s2f : float
-            Final observation noise variance sigma2.
+        2. s2f : float | np.ndarray
+            Final observation noise variance sigma2; length-p psi for noise="diag".
         3. ell_pf : float | np.ndarray | None
             Final GP length-scale parameter. This is None for "gp_iid", a
             scalar for "*_single_ell", and an array with shape (d2,) for
@@ -2312,8 +2377,8 @@ def fit_hppca(
             Initial W1 used by EM.
         10. W2_init : np.ndarray, shape (p, d2)
             Initial W2 used by EM.
-        11. sigma2_init : float
-            Initial observation noise variance used by EM.
+        11. sigma2_init : float | np.ndarray
+            Initial observation noise variance used by EM; length-p for noise="diag".
         12. ell_param_init : float | np.ndarray | None
             Initial length-scale parameter used by EM.
         13. Y_list : list[np.ndarray]
@@ -2400,6 +2465,9 @@ def fit_hppca(
         J = int(np.asarray(survey_times).shape[0])
         Y_obs_tensor = None
 
+    if noise not in ("iso", "diag"):
+        raise ValueError("noise must be 'iso' or 'diag'")
+
     # 2) Choose initializer
     init_start = time.perf_counter()
     if diagnostics is not None:
@@ -2409,10 +2477,15 @@ def fit_hppca(
             raise ValueError("provided initialization requires W1_init, W2_init and sigma2_init")
         W1_init = np.asarray(W1_init, dtype=float).copy()
         W2_init = np.asarray(W2_init, dtype=float).copy()
-        sigma2_init = float(sigma2_init)
+        if noise == "diag" and np.ndim(sigma2_init) > 0:
+            sigma2_init = np.asarray(sigma2_init, dtype=float).reshape(-1).copy()
+            if sigma2_init.size != p:
+                raise ValueError("sigma2_init must be a scalar or have length p for noise='diag'")
+        else:
+            sigma2_init = float(sigma2_init)
         if W1_init.shape != (p,d1) or W2_init.shape != (p,d2):
             raise ValueError("Initial loading matrices have incorrect dimensions")
-        if not np.isfinite(W1_init).all() or not np.isfinite(W2_init).all() or not np.isfinite(sigma2_init) or sigma2_init <= 0:
+        if not np.isfinite(W1_init).all() or not np.isfinite(W2_init).all() or not np.all(np.isfinite(sigma2_init)) or np.any(np.asarray(sigma2_init) <= 0):
             raise ValueError("Initial parameters must be finite with positive noise variance")
         if "iid" in kernel_method:
             ell_param_init = None
@@ -2469,6 +2542,8 @@ def fit_hppca(
             p, d1, d2, J, survey_times, kernel_method
         )
 
+    if noise == "diag" and np.ndim(sigma2_init) == 0:
+        sigma2_init = np.full(p, float(sigma2_init))
     if diagnostics is not None:
         diagnostics["initialization_seconds"] = time.perf_counter()-init_start
     # 3) Run EM
